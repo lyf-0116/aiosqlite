@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
@@ -43,6 +43,30 @@ def set_exception(fut: asyncio.Future, e: BaseException) -> None:
 
 _STOP_RUNNING_SENTINEL = object()
 _TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
+_STOP_MARKER = "_aiosqlite_stop"
+
+
+def _is_stop_call(function: Callable[[], Any]) -> bool:
+    """Return whether a queued call is responsible for stopping the worker."""
+    return bool(getattr(function, _STOP_MARKER, False))
+
+
+def _fail_pending(tx: _TxQueue) -> None:
+    """Wake up callers whose queued work will never be executed."""
+    while True:
+        try:
+            future, _ = tx.get_nowait()
+        except Empty:
+            break
+
+        if future is not None:
+            try:
+                future.get_loop().call_soon_threadsafe(
+                    set_exception, future, ValueError("Connection closed")
+                )
+            except RuntimeError:
+                # The event loop is already gone, so there is nobody left to wake.
+                LOG.debug("event loop closed while draining transaction queue")
 
 
 def _connection_worker_thread(tx: _TxQueue):
@@ -57,6 +81,11 @@ def _connection_worker_thread(tx: _TxQueue):
         # futures)
 
         future, function = tx.get()
+        stopping = _is_stop_call(function)
+
+        if future is not None and future.done() and not stopping:
+            LOG.debug("skipping cancelled operation %s", function)
+            continue
 
         try:
             LOG.debug("executing %s", function)
@@ -67,12 +96,17 @@ def _connection_worker_thread(tx: _TxQueue):
             LOG.debug("operation %s completed", function)
 
             if result is _STOP_RUNNING_SENTINEL:
+                _fail_pending(tx)
                 break
 
         except BaseException as e:  # noqa B036
             LOG.debug("returning exception %s", e)
             if future:
                 future.get_loop().call_soon_threadsafe(set_exception, future, e)
+
+            if stopping:
+                _fail_pending(tx)
+                break
 
 
 class Connection:
@@ -86,6 +120,8 @@ class Connection:
         self._connection: Optional[sqlite3.Connection] = None
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
+        self._tx_lock = Lock()
+        self._stop_future: Optional[asyncio.Future] = None
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
 
@@ -115,7 +151,6 @@ class Connection:
 
     def stop(self) -> Optional[asyncio.Future]:
         """Stop the background thread. Prefer `async with` or `await close()`"""
-        self._running = False
 
         def close_and_stop():
             if self._connection is not None:
@@ -123,13 +158,22 @@ class Connection:
                 self._connection = None
             return _STOP_RUNNING_SENTINEL
 
-        try:
-            future = asyncio.get_event_loop().create_future()
-        except Exception:
-            future = None
+        setattr(close_and_stop, _STOP_MARKER, True)
 
-        self._tx.put_nowait((future, close_and_stop))
-        return future
+        with self._tx_lock:
+            if not self._running:
+                return self._stop_future
+
+            self._running = False
+
+            try:
+                future = asyncio.get_event_loop().create_future()
+            except Exception:
+                future = None
+
+            self._stop_future = future
+            self._tx.put_nowait((future, close_and_stop))
+            return future
 
     @property
     def _conn(self) -> sqlite3.Connection:
@@ -149,13 +193,14 @@ class Connection:
 
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
-        if not self._running or not self._connection:
-            raise ValueError("Connection closed")
-
         function = partial(fn, *args, **kwargs)
         future = asyncio.get_event_loop().create_future()
 
-        self._tx.put_nowait((future, function))
+        with self._tx_lock:
+            if not self._running or not self._connection:
+                raise ValueError("Connection closed")
+
+            self._tx.put_nowait((future, function))
 
         return await future
 
@@ -164,7 +209,13 @@ class Connection:
         if self._connection is None:
             try:
                 future = asyncio.get_event_loop().create_future()
-                self._tx.put_nowait((future, self._connector))
+
+                with self._tx_lock:
+                    if not self._running:
+                        raise ValueError("Connection closed")
+
+                    self._tx.put_nowait((future, self._connector))
+
                 self._connection = await future
             except BaseException:
                 self.stop()
@@ -202,8 +253,19 @@ class Connection:
         if self._connection is None:
             return
 
+        if not self._running:
+            future = self._stop_future
+            if future:
+                await future
+            self._connection = None
+            return
+
         try:
             await self._execute(self._conn.close)
+        except ValueError:
+            if self._running:
+                raise
+            LOG.info("connection closed while closing")
         except Exception:
             LOG.info("exception occurred while closing connection")
             raise

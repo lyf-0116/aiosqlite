@@ -42,8 +42,14 @@ class Result(AbstractAsyncContextManager[_T], Coroutine[Any, Any, _T]):
         return self._obj
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        if isinstance(self._obj, Cursor):
-            await self._obj.close()
+        if not isinstance(self._obj, Cursor):
+            return
+        if self._obj._conn._connection is None:
+            return
+        if not self._obj._conn._running:
+            return
+
+        await self._obj.close()
 
 
 def contextmanager(

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -435,6 +435,92 @@ class SmokeTest(IsolatedAsyncioTestCase):
             await cursor.fetchall()
         with self.assertRaisesRegex(ValueError, "Connection closed"):
             await cursor.fetchall()
+
+    async def test_cancelled_operation_is_not_executed(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table orders (id integer)")
+            await db.commit()
+
+            gate = Event()
+            started = Event()
+
+            def block():
+                started.set()
+                gate.wait()
+                return 1
+
+            await db.create_function("block", 0, block)
+            blocker = asyncio.create_task(db.execute("select block()"))
+            await asyncio.to_thread(started.wait)
+
+            insert = asyncio.create_task(db.execute("insert into orders values (1)"))
+            await asyncio.sleep(0.05)
+            insert.cancel()
+
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await insert
+            finally:
+                gate.set()
+
+            await blocker
+
+            async with db.execute("select count(*) from orders") as cursor:
+                self.assertEqual(await cursor.fetchone(), (0,))
+
+    async def test_stop_wakes_queued_callers(self):
+        db = await aiosqlite.connect(":memory:")
+
+        gate = Event()
+        started = Event()
+
+        def block():
+            started.set()
+            gate.wait()
+
+        blocker = asyncio.create_task(db._execute(block))
+        await asyncio.to_thread(started.wait)
+
+        stop_future = db.stop()
+
+        late_future = asyncio.get_event_loop().create_future()
+        late_called = Event()
+        db._tx.put_nowait((late_future, late_called.set))
+
+        try:
+            with self.assertRaisesRegex(ValueError, "Connection closed"):
+                await db.execute("select 1")
+        finally:
+            gate.set()
+
+        await asyncio.wait_for(blocker, 1)
+        with self.assertRaisesRegex(ValueError, "Connection closed"):
+            await asyncio.wait_for(late_future, 1)
+
+        if stop_future:
+            await asyncio.wait_for(stop_future, 1)
+
+        db._thread.join(1)
+        self.assertFalse(late_called.is_set())
+        self.assertFalse(db._thread.is_alive())
+
+    async def test_cursor_and_result_close_on_closed_connection(self):
+        db = await aiosqlite.connect(":memory:")
+        cursor = await db.execute("select 1")
+        result = db.execute("select 2")
+        await result.__aenter__()
+
+        await db.close()
+
+        await cursor.close()
+        await result.__aexit__(None, None, None)
+
+    async def test_close_after_stop(self):
+        db = await aiosqlite.connect(":memory:")
+        stop_future = db.stop()
+        self.assertIs(db.stop(), stop_future)
+
+        await asyncio.wait_for(db.close(), 1)
 
     async def test_cursor_on_closed_connection_loop(self):
         db = await aiosqlite.connect(self.db)

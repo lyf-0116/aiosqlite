@@ -69,7 +69,14 @@ class Cursor:
 
     async def close(self) -> None:
         """Close the cursor."""
-        await self._execute(self._cursor.close)
+        if self._conn._connection is None or not self._conn._running:
+            return
+
+        try:
+            await self._execute(self._cursor.close)
+        except ValueError:
+            if self._conn._connection is not None and self._conn._running:
+                raise
 
     @property
     def rowcount(self) -> int:
