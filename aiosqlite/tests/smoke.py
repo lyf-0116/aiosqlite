@@ -256,6 +256,45 @@ class SmokeTest(IsolatedAsyncioTestCase):
                 self.assertEqual(row["k"], 1)
                 self.assertEqual(row["d"], b"hi")
 
+    async def test_isolation_level(self):
+        async with aiosqlite.connect(self.db) as db:
+            self.assertEqual(db.isolation_level, "")
+
+            db.isolation_level = "IMMEDIATE"
+            # the setter is queued; the new value is published once the
+            # worker applies it, ahead of any subsequently queued statement
+            async with db.execute("select 1"):
+                pass
+            self.assertEqual(db.isolation_level, "IMMEDIATE")
+
+            db.isolation_level = None
+            async with db.execute("select 1"):
+                pass
+            self.assertIsNone(db.isolation_level)
+
+    async def test_executescript_implicit_commit(self):
+        async with aiosqlite.connect(self.db) as db:
+            async with db.cursor() as cursor:
+                await cursor.execute(
+                    "create table test_script_commit (i integer primary key asc)"
+                )
+                await cursor.execute("insert into test_script_commit default values")
+                self.assertTrue(db.in_transaction)
+
+                # executescript implicitly commits any pending transaction first
+                await cursor.executescript(
+                    "insert into test_script_commit default values;"
+                )
+                self.assertFalse(db.in_transaction)
+
+                # the implicit commit means rollback cannot undo earlier inserts
+                await db.rollback()
+                self.assertFalse(db.in_transaction)
+
+            async with db.execute("select count(*) from test_script_commit") as cur:
+                row = await cur.fetchone()
+                self.assertEqual(row, (2,))
+
     async def test_fetch_all(self):
         async with aiosqlite.connect(self.db) as db:
             await db.execute(

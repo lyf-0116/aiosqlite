@@ -8,6 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
+import weakref
 from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
@@ -45,7 +46,31 @@ _STOP_RUNNING_SENTINEL = object()
 _TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
 
 
-def _connection_worker_thread(tx: _TxQueue):
+class _TransactionState:
+    """
+    Transaction boundary state published by the worker thread.
+
+    The worker refreshes this snapshot after every queue item and advances
+    ``generation``, so both ``Connection.in_transaction`` and
+    ``Connection.isolation_level`` can be read from any thread without
+    touching the sqlite3 connection directly.
+
+    :meta private:
+    """
+
+    __slots__ = ("generation", "in_transaction", "isolation_level")
+
+    def __init__(self) -> None:
+        self.generation = 0
+        self.in_transaction = False
+        self.isolation_level: Optional[str] = None
+
+
+def _connection_worker_thread(
+    tx: _TxQueue,
+    connection: "weakref.ReferenceType[Connection]",
+    state: _TransactionState,
+):
     """
     Execute function calls on a separate thread.
 
@@ -61,6 +86,23 @@ def _connection_worker_thread(tx: _TxQueue):
         try:
             LOG.debug("executing %s", function)
             result = function()
+
+            # Resolve the raw connection without keeping a strong reference
+            # to the proxy alive in this frame between queue items.
+            raw = getattr(connection(), "_connection", None)
+            if raw is None and isinstance(result, sqlite3.Connection):
+                # The connector just ran; the proxy hasn't stored it yet.
+                raw = result
+            if raw is None:
+                state.in_transaction = False
+            else:
+                try:
+                    state.in_transaction = raw.in_transaction
+                    state.isolation_level = raw.isolation_level
+                except sqlite3.Error:
+                    # The queue item closed the connection.
+                    state.in_transaction = False
+            state.generation += 1
 
             if future:
                 future.get_loop().call_soon_threadsafe(set_result, future, result)
@@ -86,8 +128,12 @@ class Connection:
         self._connection: Optional[sqlite3.Connection] = None
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
+        self._state = _TransactionState()
         self._iter_chunk_size = iter_chunk_size
-        self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        self._thread = Thread(
+            target=_connection_worker_thread,
+            args=(self._tx, weakref.ref(self), self._state),
+        )
 
         if loop is not None:
             warn(
@@ -283,15 +329,20 @@ class Connection:
 
     @property
     def in_transaction(self) -> bool:
-        return self._conn.in_transaction
+        """True if a transaction is active, as of the last completed queue item."""
+        return self._state.in_transaction
 
     @property
     def isolation_level(self) -> Optional[str]:
-        return self._conn.isolation_level
+        """The isolation level, as of the last completed queue item."""
+        return self._state.isolation_level
 
     @isolation_level.setter
     def isolation_level(self, value: IsolationLevel) -> None:
-        self._conn.isolation_level = value
+        # Queue the change so it applies in order with respect to statements
+        # already queued, and so the worker thread is the only writer.
+        conn = self._conn
+        self._tx.put_nowait((None, partial(setattr, conn, "isolation_level", value)))
 
     @property
     def row_factory(self) -> Optional[type]:
